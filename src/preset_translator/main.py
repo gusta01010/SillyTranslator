@@ -1,364 +1,370 @@
+#!/usr/bin/env python3
+"""SillyTavern JSON Translator - single file, standard library only."""
+import json, os, re, time, random, threading
+import urllib.request, urllib.parse, urllib.error
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-import threading
-import os
-from engine import TranslationConfig, TranslationEngine, load_json_safe, save_json
 
-class TranslatorApp:
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "translator_config.json")
+
+TARGET_FIELDS = {
+    "content", "new_group_chat_prompt", "new_example_chat_prompt",
+    "continue_nudge_prompt", "wi_format", "personality_format",
+    "group_nudge_prompt", "scenario_format", "new_chat_prompt",
+    "impersonation_prompt", "bias_preset_selected", "assistant_impersonation",
+    "assistant_prefill",
+}
+
+LANGUAGES = {
+    "Portuguese": "pt", "Spanish": "es", "French": "fr", "German": "de",
+    "Italian": "it", "Russian": "ru", "Polish": "pl", "Turkish": "tr",
+    "Ukrainian": "uk", "Dutch": "nl", "Indonesian": "id", "Vietnamese": "vi",
+    "Japanese": "ja", "Korean": "ko", "Chinese (Simplified)": "zh-CN",
+    "Chinese (Traditional)": "zh-TW", "Arabic": "ar", "Hindi": "hi", "English": "en",
+}
+
+# name: (OpenAI-compatible base URL, default model)
+PROVIDERS = {
+    "OpenRouter": ("https://openrouter.ai/api/v1", "deepseek/deepseek-chat-v3-0324:free"),
+    "Groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "NanoGPT": ("https://nano-gpt.com/api/v1", "gpt-4o-mini"),
+}
+
+CODE_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")      # left untouched
+NAME_SWAP = {"{{char}}": "Jane", "{{user}}": "James"}  # so translators don't mangle macros
+CHUNK_LIMIT = 4000
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+
+# ---------------------------------------------------------------- helpers
+
+def http(url, data=None, headers=None, timeout=60):
+    req = urllib.request.Request(url, data=data, headers={**UA, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8")
+
+
+def with_retry(fn, label, log, attempts=6):
+    delay = 5
+    for i in range(1, attempts + 1):
+        try:
+            return fn()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:300]
+            retryable, err = (e.code == 429 or e.code >= 500), f"HTTP {e.code}: {body}"
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            retryable, err = True, str(e)
+        if not retryable or i == attempts:
+            raise RuntimeError(f"{label} failed: {err}")
+        log(f"{label}: {err[:120]} | retry {i}/{attempts - 1} in {delay}s")
+        time.sleep(delay + random.random() * 2)
+        delay = min(delay * 2, 120)
+
+
+def chunks(text, limit=CHUNK_LIMIT):
+    """Split on line boundaries (newlines kept) into pieces <= limit."""
+    out, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            cut = line.rfind(" ", 0, limit)
+            cut = cut if cut > 0 else limit
+            if cur:
+                out.append(cur); cur = ""
+            out.append(line[:cut]); line = line[cut:]
+        if cur and len(cur) + len(line) > limit:
+            out.append(cur); cur = ""
+        cur += line
+    if cur:
+        out.append(cur)
+    return out
+
+
+def find_fields(data):
+    found = []
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in TARGET_FIELDS and isinstance(v, str) and v.strip():
+                    found.append((node, k))
+                elif isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(data)
+    return found
+
+
+# ---------------------------------------------------------------- translator
+
+class Translator:
+    def __init__(self, settings, log):
+        self.s, self.log = settings, log
+        self.cache, self.last = {}, 0.0
+
+    def _pace(self, gap):
+        wait = gap - (time.monotonic() - self.last)
+        if wait > 0:
+            time.sleep(wait)
+        self.last = time.monotonic()
+
+    def google(self, text):
+        url = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode(
+            {"client": "gtx", "sl": "auto", "tl": self.s["code"], "dt": "t"})
+        body = urllib.parse.urlencode({"q": text}).encode()
+        def call():
+            self._pace(0.6)
+            data = json.loads(http(url, body, {"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"}))
+            return "".join(seg[0] for seg in data[0] if seg and seg[0])
+        return with_retry(call, "Google", self.log)
+
+    def llm(self, text):
+        base = PROVIDERS[self.s["provider"]][0]
+        angle = ("Translate text inside angle brackets (<...>) normally." if self.s["translate_angle"]
+                 else "Leave anything inside angle brackets (<...>) exactly as is.")
+        prompt = (f"Translate the following text into {self.s['lang']}.\n"
+                  f"- Output ONLY the translation, nothing else.\n"
+                  f"- Keep all line breaks and formatting exactly.\n"
+                  f"- {angle}\n"
+                  f"- Do not translate the names Jane and James.\n\n{text}")
+        payload = json.dumps({"model": self.s["model"], "temperature": 0.1,
+                              "messages": [{"role": "user", "content": prompt}]}).encode()
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.s['api_key']}"}
+        def call():
+            self._pace(0.5)
+            data = json.loads(http(base + "/chat/completions", payload, headers, timeout=120))
+            if "error" in data:
+                raise RuntimeError(f"API error: {data['error']}")
+            out = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+            out = re.sub(r"<think>[\s\S]*?</think>", "", out, flags=re.I).strip()
+            if not out:
+                raise ConnectionError("empty response")
+            return out
+        return with_retry(call, self.s["provider"], self.log)
+
+    def _piece(self, piece):
+        core = piece.strip()
+        if not core or not re.search(r"[^\W\d_]", core):  # nothing translatable
+            return piece
+        lead = piece[:len(piece) - len(piece.lstrip())]
+        trail = piece[len(piece.rstrip()):]
+        if core not in self.cache:
+            self.cache[core] = (self.llm if self.s["use_llm"] else self.google)(core)
+        return lead + self.cache[core] + trail
+
+    def _prose(self, text):
+        if not text.strip():
+            return text
+        for macro, name in NAME_SWAP.items():
+            text = text.replace(macro, name)
+        out = "".join(self._piece(c) for c in chunks(text))
+        for macro, name in NAME_SWAP.items():
+            out = re.sub(rf"\b{name}\b", macro, out)
+        return out
+
+    def translate(self, text):
+        out, pos = [], 0
+        for m in CODE_RE.finditer(text):
+            out += [self._prose(text[pos:m.start()]), m.group(0)]
+            pos = m.end()
+        out.append(self._prose(text[pos:]))
+        return "".join(out)
+
+
+# ---------------------------------------------------------------- GUI
+
+def load_config():
+    cfg = {"lang": "Portuguese", "use_llm": False, "provider": "OpenRouter",
+           "keys": {}, "models": {}, "translate_angle": False, "output_dir": ""}
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    if cfg["lang"] not in LANGUAGES: cfg["lang"] = "Portuguese"
+    if cfg["provider"] not in PROVIDERS: cfg["provider"] = "OpenRouter"
+    return cfg
+
+
+class App:
     def __init__(self, root):
-        self.root = root
-        self.config = TranslationConfig()
-        self.engine = TranslationEngine()
+        self.root, self.cfg = root, load_config()
+        root.title("SillyTavern JSON Translator")
+        root.geometry("760x620"); root.minsize(640, 520)
+        root.protocol("WM_DELETE_WINDOW", self.close)
 
-        self.root.title("SillyTavern Character Translator")
-        self.root.geometry("850x500")
-        self.root.minsize(850, 500)
-        
-        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+        self.lang = tk.StringVar(value=self.cfg["lang"])
+        self.use_llm = tk.BooleanVar(value=self.cfg["use_llm"])
+        self.provider = tk.StringVar(value=self.cfg["provider"])
+        self.key, self.model = tk.StringVar(), tk.StringVar()
+        self.angle = tk.BooleanVar(value=self.cfg["translate_angle"])
+        self.outdir = tk.StringVar(value=self.cfg["output_dir"])
+        self.shown_provider = self.provider.get()
+        self._load_provider_fields()
 
-        self.translate_angle_var = tk.BooleanVar(value=self.config.data.get("translate_angle"))
-        self.save_location_var = tk.StringVar(value=self.config.data.get("save_location"))
-        self.use_llm_var = tk.BooleanVar(value=self.config.data.get("use_llm_translation"))
-        self.llm_provider_var = tk.StringVar(value=self.config.data.get("llm_provider"))
-        
-        self.openrouter_api_key_var = tk.StringVar(value=self.config.data.get("openrouter_api_key"))
-        self.openrouter_model_var = tk.StringVar(value=self.config.data.get("openrouter_model"))
-        self.groq_api_key_var = tk.StringVar(value=self.config.data.get("groq_api_key"))
-        self.groq_model_var = tk.StringVar(value=self.config.data.get("groq_model"))
-        self.nanogpt_api_key_var = tk.StringVar(value=self.config.data.get("nanogpt_api_key"))
-        self.nanogpt_model_var = tk.StringVar(value=self.config.data.get("nanogpt_model"))
+        f = ttk.Frame(root, padding=12); f.pack(fill="both", expand=True)
+        f.columnconfigure(1, weight=1)
 
-        main_frame = ttk.Frame(root, padding="15")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        main_frame.columnconfigure(0, weight=1)
-        main_frame.rowconfigure(2, weight=1)
+        ttk.Label(f, text="Language:").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(f, textvariable=self.lang, values=list(LANGUAGES), state="readonly",
+                     width=24).grid(row=0, column=1, sticky="w")
 
-        self._create_top_options_frame(main_frame)
-        self._create_llm_frame(main_frame)
-        self._create_file_list_frame(main_frame)
-        self._create_status_and_action_frame(main_frame)
-        
-        self._update_llm_ui_visibility()
+        eng = ttk.Frame(f); eng.grid(row=1, column=0, columnspan=3, sticky="w", pady=6)
+        ttk.Radiobutton(eng, text="Google Translate (free)", variable=self.use_llm, value=False,
+                        command=self._toggle_llm).pack(side="left")
+        ttk.Radiobutton(eng, text="LLM (better quality)", variable=self.use_llm, value=True,
+                        command=self._toggle_llm).pack(side="left", padx=12)
 
-    def on_closing(self):
-        self._save_config()
+        self.llm_box = ttk.LabelFrame(f, text="LLM settings", padding=8)
+        self.llm_box.columnconfigure(1, weight=1)
+        ttk.Label(self.llm_box, text="Provider:").grid(row=0, column=0, sticky="w")
+        cb = ttk.Combobox(self.llm_box, textvariable=self.provider, values=list(PROVIDERS),
+                          state="readonly", width=15)
+        cb.grid(row=0, column=1, sticky="w")
+        cb.bind("<<ComboboxSelected>>", self._provider_changed)
+        ttk.Label(self.llm_box, text="API key:").grid(row=1, column=0, sticky="w")
+        ttk.Entry(self.llm_box, textvariable=self.key, show="*").grid(row=1, column=1, sticky="ew", pady=2)
+        ttk.Label(self.llm_box, text="Model:").grid(row=2, column=0, sticky="w")
+        ttk.Entry(self.llm_box, textvariable=self.model).grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Checkbutton(self.llm_box, text="Also translate text inside <...>",
+                        variable=self.angle).grid(row=3, column=0, columnspan=2, sticky="w")
+
+        ttk.Label(f, text="Save to:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(f, textvariable=self.outdir).grid(row=3, column=1, sticky="ew", padx=4, pady=(8, 0))
+        ttk.Button(f, text="Browse", command=self._browse).grid(row=3, column=2, pady=(8, 0))
+        ttk.Label(f, text="(leave empty to save next to each original file)",
+                  foreground="gray").grid(row=4, column=1, sticky="w")
+
+        ttk.Label(f, text="Files:").grid(row=5, column=0, sticky="nw", pady=(8, 0))
+        self.files = tk.Listbox(f, selectmode="extended", height=8)
+        self.files.grid(row=5, column=1, sticky="nsew", padx=4, pady=(8, 0))
+        f.rowconfigure(5, weight=1)
+        btns = ttk.Frame(f); btns.grid(row=5, column=2, sticky="n", pady=(8, 0))
+        self.add_btn = ttk.Button(btns, text="Add", command=self._add_files); self.add_btn.pack(fill="x")
+        self.rm_btn = ttk.Button(btns, text="Remove", command=self._remove_files); self.rm_btn.pack(fill="x", pady=2)
+
+        self.bar = ttk.Progressbar(f, mode="determinate")
+        self.bar.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(10, 4))
+        self.logbox = tk.Text(f, height=7, state="disabled", wrap="word")
+        self.logbox.grid(row=7, column=0, columnspan=3, sticky="nsew")
+        self.start_btn = ttk.Button(f, text="Start Translation", command=self.start)
+        self.start_btn.grid(row=8, column=0, columnspan=3, pady=(10, 0))
+
+        self._toggle_llm()
+
+    # --- settings plumbing
+    def _load_provider_fields(self):
+        p = self.provider.get()
+        self.key.set(self.cfg["keys"].get(p, ""))
+        self.model.set(self.cfg["models"].get(p) or PROVIDERS[p][1])
+
+    def _store_provider_fields(self):
+        self.cfg["keys"][self.shown_provider] = self.key.get().strip()
+        self.cfg["models"][self.shown_provider] = self.model.get().strip()
+
+    def _provider_changed(self, _=None):
+        self._store_provider_fields()
+        self.shown_provider = self.provider.get()
+        self._load_provider_fields()
+
+    def _toggle_llm(self):
+        if self.use_llm.get():
+            self.llm_box.grid(row=2, column=0, columnspan=3, sticky="ew")
+        else:
+            self.llm_box.grid_remove()
+
+    def save_config(self):
+        self._store_provider_fields()
+        self.cfg.update(lang=self.lang.get(), use_llm=self.use_llm.get(), provider=self.provider.get(),
+                        translate_angle=self.angle.get(), output_dir=self.outdir.get().strip())
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.cfg, f, indent=2)
+        except OSError as e:
+            print(f"Could not save config: {e}")
+
+    def close(self):
+        self.save_config()
         self.root.destroy()
 
-    def _create_top_options_frame(self, parent):
-        frame = ttk.Frame(parent)
-        frame.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        frame.columnconfigure(1, weight=1)
+    # --- UI actions
+    def _browse(self):
+        d = filedialog.askdirectory(title="Save translated files to...")
+        if d: self.outdir.set(d)
 
-        lang_frame = ttk.Frame(frame)
-        lang_frame.grid(row=0, column=0, sticky="w")
-        ttk.Label(lang_frame, text="Target Language:").pack(side=tk.LEFT, padx=(0, 5))
-        self.lang_combobox = ttk.Combobox(lang_frame, values=list(self.config.languages.values()), state="readonly", width=15)
-        self.lang_combobox.set(self.config.get_native_name(self.config.current_lang))
-        self.lang_combobox.pack(side=tk.LEFT)
-        self.lang_combobox.bind('<<ComboboxSelected>>', self._update_language_config)
+    def _add_files(self):
+        existing = set(self.files.get(0, "end"))
+        for p in filedialog.askopenfilenames(filetypes=[("JSON", "*.json"), ("All files", "*.*")]):
+            if p not in existing: self.files.insert("end", p)
 
-        options_frame = ttk.Frame(frame)
-        options_frame.grid(row=0, column=1, sticky="e")
-        ttk.Checkbutton(options_frame, text="Translate content inside <...> brackets (LLM only)", variable=self.translate_angle_var).pack(side=tk.LEFT, padx=(0, 15))
-        
-        ttk.Label(options_frame, text="Save Location:").pack(side=tk.LEFT, padx=(0,5))
-        
-        save_loc_container = ttk.Frame(options_frame)
-        save_loc_container.pack(side=tk.LEFT)
-        
-        st_frame = ttk.Frame(save_loc_container)
-        st_frame.pack(side=tk.LEFT)
-        self.silly_radio = ttk.Radiobutton(st_frame, text="SillyTavern folder", variable=self.save_location_var, value="silly", command=self._update_save_location_ui)
-        self.silly_radio.pack(side=tk.LEFT)
-        self.change_st_path_button = ttk.Button(st_frame, text="Change", command=self._select_silly_tavern_path)
-        self.change_st_path_button.pack(side=tk.LEFT, padx=(2, 5))
+    def _remove_files(self):
+        for i in reversed(self.files.curselection()): self.files.delete(i)
 
-        self.custom_radio = ttk.Radiobutton(save_loc_container, text="Custom folder", variable=self.save_location_var, value="custom", command=self._update_save_location_ui)
-        self.custom_radio.pack(side=tk.LEFT)
-        
-        self._update_save_location_ui()
+    def log(self, msg):
+        print(msg)
+        def write():
+            self.logbox.config(state="normal")
+            self.logbox.insert("end", msg + "\n"); self.logbox.see("end")
+            self.logbox.config(state="disabled")
+        self.root.after(0, write)
 
-    def _create_llm_frame(self, parent):
-        llm_container = ttk.Frame(parent)
-        llm_container.grid(row=1, column=0, sticky="ew", pady=(0, 5))
-        llm_container.columnconfigure(0, weight=1)
+    def _progress(self, fi, nfiles, i, nfields):
+        pct = (fi + (i / nfields if nfields else 1)) / nfiles * 100
+        self.root.after(0, lambda: self.bar.config(value=pct))
 
-        self.use_llm_checkbox = ttk.Checkbutton(llm_container, text="ON: Use LLM for Translation (RECOMMENDED!)\nOFF: Use Google Translate", variable=self.use_llm_var, command=self._update_llm_ui_visibility)
-        self.use_llm_checkbox.grid(row=0, column=0, sticky="w")
+    def _set_busy(self, busy):
+        for b in (self.start_btn, self.add_btn, self.rm_btn):
+            b.config(state="disabled" if busy else "normal")
 
-        self.llm_options_frame = ttk.LabelFrame(llm_container, text="LLM Settings", padding=(10, 5))
-        self.llm_options_frame.columnconfigure(1, weight=1)
-        
-        provider_frame = ttk.Frame(self.llm_options_frame)
-        provider_frame.grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 5))
-        ttk.Label(provider_frame, text="Provider:").pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Radiobutton(provider_frame, text="OpenRouter", variable=self.llm_provider_var, value="openrouter", command=self._update_llm_provider_ui).pack(side=tk.LEFT)
-        ttk.Radiobutton(provider_frame, text="Groq", variable=self.llm_provider_var, value="groq", command=self._update_llm_provider_ui).pack(side=tk.LEFT, padx=10)
-        ttk.Radiobutton(provider_frame, text="NanoGPT", variable=self.llm_provider_var, value="nanogpt", command=self._update_llm_provider_ui).pack(side=tk.LEFT)
-
-        self.or_api_label = ttk.Label(self.llm_options_frame, text="OpenRouter API Key:")
-        self.or_model_label = ttk.Label(self.llm_options_frame, text="OpenRouter Model:")
-        self.or_api_entry = ttk.Entry(self.llm_options_frame, textvariable=self.openrouter_api_key_var, show='*', width=40)
-        self.or_model_entry = ttk.Entry(self.llm_options_frame, textvariable=self.openrouter_model_var, width=40)
-
-        self.groq_api_label = ttk.Label(self.llm_options_frame, text="Groq API Key:")
-        self.groq_model_label = ttk.Label(self.llm_options_frame, text="Groq Model:")
-        self.groq_api_entry = ttk.Entry(self.llm_options_frame, textvariable=self.groq_api_key_var, show='*', width=40)
-        self.groq_model_entry = ttk.Entry(self.llm_options_frame, textvariable=self.groq_model_var, width=40)
-
-        self.nano_api_label = ttk.Label(self.llm_options_frame, text="NanoGPT API Key:")
-        self.nano_model_label = ttk.Label(self.llm_options_frame, text="NanoGPT Model:")
-        self.nano_api_entry = ttk.Entry(self.llm_options_frame, textvariable=self.nanogpt_api_key_var, show='*', width=40)
-        self.nano_model_entry = ttk.Entry(self.llm_options_frame, textvariable=self.nanogpt_model_var, width=40)
-        
-        self._update_llm_provider_ui()
-
-    def _update_llm_ui_visibility(self):
-        if self.use_llm_var.get():
-            self.llm_options_frame.grid(row=1, column=0, sticky="ew", padx=5, pady=5)
-        else:
-            self.llm_options_frame.grid_forget()
-
-    def _create_file_list_frame(self, parent):
-        list_container = ttk.Frame(parent)
-        list_container.grid(row=3, column=0, sticky="nsew", pady=(5,0))
-        list_container.rowconfigure(1, weight=1)
-        list_container.columnconfigure(0, weight=1)
-        
-        ttk.Label(list_container, text="Files to Translate:", font=("", 10, "bold")).grid(row=0, column=0, columnspan=2, sticky='w', pady=(5,2))
-
-        list_frame = ttk.Frame(list_container)
-        list_frame.grid(row=1, column=0, sticky="nsew")
-        list_frame.rowconfigure(0, weight=1)
-        list_frame.columnconfigure(0, weight=1)
-
-        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL)
-        self.file_list = tk.Listbox(list_frame, selectmode="extended", yscrollcommand=scrollbar.set)
-        scrollbar.config(command=self.file_list.yview)
-        self.file_list.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-
-        button_frame = ttk.Frame(list_container)
-        button_frame.grid(row=1, column=1, sticky="ns", padx=(10, 0))
-        self.select_button = ttk.Button(button_frame, text="Select Files", command=self.select_files)
-        self.select_button.pack(pady=2, fill=tk.X)
-        self.remove_button = ttk.Button(button_frame, text="Remove", command=self.remove_selected_files)
-        self.remove_button.pack(pady=2, fill=tk.X)
-
-    def _create_status_and_action_frame(self, parent):
-        self.progress_bar = ttk.Progressbar(parent, orient='horizontal', mode='determinate')
-        self.progress_bar.grid(row=4, column=0, sticky="ew", pady=(10, 2))
-        self.status_label = ttk.Label(parent, text="Idle", anchor="center")
-        self.status_label.grid(row=5, column=0, sticky="ew")
-        self.translate_button = ttk.Button(parent, text="Start Translation", command=self.start_translation)
-        self.translate_button.grid(row=6, column=0, pady=(10, 0))
-
-    def _update_language_config(self, event=None):
-        selected_lang_name = self.lang_combobox.get()
-        lang_code = self.config.get_lang_code(selected_lang_name)
-        if lang_code and lang_code != self.config.current_lang:
-            self.config.current_lang = lang_code
-
-    def _update_llm_provider_ui(self):
-        provider = self.llm_provider_var.get()
-        for widget in [self.or_api_label, self.or_api_entry, self.or_model_label, self.or_model_entry,
-                       self.groq_api_label, self.groq_api_entry, self.groq_model_label, self.groq_model_entry,
-                       self.nano_api_label, self.nano_api_entry, self.nano_model_label, self.nano_model_entry]:
-            widget.grid_forget()
-
-        if provider == 'openrouter':
-            self.or_api_label.grid(row=1, column=0, sticky='w', pady=2, padx=5)
-            self.or_api_entry.grid(row=1, column=1, sticky='ew', pady=2)
-            self.or_model_label.grid(row=2, column=0, sticky='w', pady=2, padx=5)
-            self.or_model_entry.grid(row=2, column=1, sticky='ew', pady=2)
-        elif provider == 'groq':
-            messagebox.showwarning("Warning!", "Recently groq began to restrict multiple accounts due to violation of their terms of service, be very careful using this service because it can get your organization restricted.")
-            self.groq_api_label.grid(row=1, column=0, sticky='w', pady=2, padx=5)
-            self.groq_api_entry.grid(row=1, column=1, sticky='ew', pady=2)
-            self.groq_model_label.grid(row=2, column=0, sticky='w', pady=2, padx=5)
-            self.groq_model_entry.grid(row=2, column=1, sticky='ew', pady=2)
-        elif provider == 'nanogpt':
-            self.nano_api_label.grid(row=1, column=0, sticky='w', pady=2, padx=5)
-            self.nano_api_entry.grid(row=1, column=1, sticky='ew', pady=2)
-            self.nano_model_label.grid(row=2, column=0, sticky='w', pady=2, padx=5)
-            self.nano_model_entry.grid(row=2, column=1, sticky='ew', pady=2)
-
-    def _update_save_location_ui(self):
-        if self.save_location_var.get() == "silly":
-            self.change_st_path_button.pack(side=tk.LEFT, padx=(2, 5))
-        else:
-            self.change_st_path_button.pack_forget()
-
-    def _select_silly_tavern_path(self):
-        path = filedialog.askdirectory(title="Select Your SillyTavern Root Folder")
-        if path:
-            self.config.data['silly_tavern_path'] = path
-            messagebox.showinfo("Path Set", f"SillyTavern path set to:\n{path}")
-
-    def _save_config(self):
-        self.config.data.update({
-            "last_used_language": self.config.current_lang,
-            "translate_angle": self.translate_angle_var.get(),
-            "save_location": self.save_location_var.get(),
-            "use_llm_translation": self.use_llm_var.get(),
-            "llm_provider": self.llm_provider_var.get(),
-            "openrouter_api_key": self.openrouter_api_key_var.get(),
-            "openrouter_model": self.openrouter_model_var.get(),
-            "groq_api_key": self.groq_api_key_var.get(),
-            "groq_model": self.groq_model_var.get(),
-            "nanogpt_api_key": self.nanogpt_api_key_var.get(),
-            "nanogpt_model": self.nanogpt_model_var.get()
-        })
-        self.config.save()
-        print("Configuration saved.")
-
-    def select_files(self):
-        filepaths = filedialog.askopenfilenames(
-            title="Select Character Files",
-            filetypes=[("JSON files", "*.json"), ("All files", "*.*")]
-        )
-        current_files = set(self.file_list.get(0, tk.END))
-        for fp in filepaths:
-            if fp not in current_files:
-                self.file_list.insert(tk.END, fp)
-
-    def remove_selected_files(self):
-        for index in reversed(self.file_list.curselection()):
-            self.file_list.delete(index)
-
-    def set_ui_state(self, is_enabled):
-        state = "normal" if is_enabled else "disabled"
-        
-        # Action buttons
-        for btn in [self.select_button, self.remove_button, self.translate_button, self.change_st_path_button]:
-            btn.config(state=state)
-            
-        # Selects and Options
-        for widget in [self.lang_combobox, self.silly_radio, self.custom_radio, self.use_llm_checkbox]:
-            widget.config(state=state)
-
-        # LLM specific inputs
-        for entry in [self.or_api_entry, self.or_model_entry, self.groq_api_entry, self.groq_model_entry, self.nano_api_entry, self.nano_model_entry]:
-            entry.config(state=state)
-        
-        # Provider radios
-        for child in self.llm_options_frame.winfo_children():
-            if isinstance(child, ttk.Frame):
-                for sub in child.winfo_children():
-                    if isinstance(sub, ttk.Radiobutton):
-                        sub.config(state=state)
-
-    def start_translation(self):
-        self._save_config()
-        files = self.file_list.get(0, tk.END)
+    # --- the actual work
+    def start(self):
+        self.save_config()
+        files = list(self.files.get(0, "end"))
         if not files:
-            messagebox.showwarning("Warning", "No files selected for translation.")
-            return
+            return messagebox.showwarning("No files", "Add some JSON files first.")
+        s = {"lang": self.lang.get(), "code": LANGUAGES[self.lang.get()], "use_llm": self.use_llm.get(),
+             "provider": self.provider.get(), "api_key": self.key.get().strip(),
+             "model": self.model.get().strip(), "translate_angle": self.angle.get(),
+             "output_dir": self.outdir.get().strip()}
+        if s["use_llm"] and not (s["api_key"] and s["model"]):
+            return messagebox.showerror("Missing settings", "Enter an API key and model.")
+        if s["output_dir"] and not os.path.isdir(s["output_dir"]):
+            return messagebox.showerror("Bad folder", "The 'Save to' folder doesn't exist.")
+        self._set_busy(True); self.bar.config(value=0)
+        threading.Thread(target=self._work, args=(files, s), daemon=True).start()
 
-        save_dir = ""
-        save_location = self.config.data["save_location"]
-        if save_location == "silly":
-            save_dir = self.config.data.get("silly_tavern_path")
-            if not save_dir or not os.path.isdir(save_dir):
-                messagebox.showerror("Error", "SillyTavern path is not set or is invalid. Please set it using the 'Change' button.")
-                return
-        elif save_location == "custom":
-            save_dir = filedialog.askdirectory(title="Select a Folder to Save Translated Files")
-            if not save_dir:
-                self.status_label.config(text="Idle")
-                return
+    def _work(self, files, s):
+        tr = Translator(s, self.log)
+        ok, failed = 0, []
+        for fi, path in enumerate(files):
+            name = os.path.basename(path)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                fields = find_fields(data)
+                self.log(f"{name}: {len(fields)} field(s) to translate")
+                for i, (node, key) in enumerate(fields):
+                    self._progress(fi, len(files), i, len(fields))
+                    node[key] = tr.translate(node[key])
+                base, ext = os.path.splitext(name)
+                out = os.path.join(s["output_dir"] or os.path.dirname(path), f"{base}_{s['code']}{ext or '.json'}")
+                with open(out, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, indent=4, ensure_ascii=False)
+                self.log(f"Saved: {out}"); ok += 1
+            except Exception as e:
+                failed.append(name); self.log(f"FAILED {name}: {e}")
+        self.root.after(0, self._done, ok, failed)
 
-        provider = self.config.data['llm_provider']
-        kwargs = {
-            "target_lang_code": self.config.current_lang,
-            "target_lang_name": self.config.get_native_name(self.config.current_lang),
-            "use_llm": self.config.data["use_llm_translation"],
-            "translate_angle": self.config.data.get("translate_angle"),
-            "llm_config": {
-                "provider": provider,
-                "api_key": self.config.data.get(f"{provider}_api_key"),
-                "model": self.config.data.get(f"{provider}_model")
-            } if self.config.data["use_llm_translation"] else None
-        }
-
-        if kwargs["use_llm"] and (not kwargs["llm_config"]["api_key"] or not kwargs["llm_config"]["model"]):
-            messagebox.showerror("Error", "LLM provider API key and model must be configured.")
-            return
-
-        self.set_ui_state(False)
-        self.progress_bar['value'] = 0
-        self.status_label.config(text="Starting translation...")
-
-        thread = threading.Thread(target=self._translation_worker, args=(files, save_dir, kwargs), daemon=True)
-        thread.start()
-
-    def _update_progress(self, current_file, total_files, filename, current_field, total_fields):
-        """Callback to update the progress bar and status label with detailed info."""
-        if total_files > 0:
-            # calculate overall progress percentage
-            progress_per_file = 100 / total_files
-            progress_for_completed_files = current_file * progress_per_file
-            
-            progress_for_current_file = 0
-            if total_fields > 0:
-                progress_for_current_file = (current_field / total_fields) * progress_per_file
-
-            total_percentage = progress_for_completed_files + progress_for_current_file
-            self.progress_bar['value'] = total_percentage
-
-            current_file_num = current_file + 1
-            if total_fields > 0:
-                status_msg = f"Translating: {os.path.basename(filename)} ({current_file_num}/{total_files}) ({current_field}/{total_fields})"
-            else:
-                status_msg = f"Processing: {os.path.basename(filename)} ({current_file_num}/{total_files}) (0 fields found)"
-            
-            self.status_label.config(text=status_msg)
-
-    def _translation_worker(self, files, save_dir, kwargs):
-        try:
-            total_files = len(files)
-            for i, file_path in enumerate(files):
-                filename = os.path.basename(file_path)
-                
-                def field_progress_callback(current_field, total_fields):
-                    self.root.after(0, self._update_progress, i, total_files, file_path, current_field, total_fields)
-
-                kwargs_with_progress = kwargs.copy()
-                kwargs_with_progress['on_progress'] = field_progress_callback
-
-                self.root.after(0, lambda f=filename: self.status_label.config(text=f"Loading: {f}..."))
-                json_data = load_json_safe(file_path)
-                if not json_data:
-                    print(f"Failed to load or empty JSON: {file_path}")
-                    self.root.after(0, self._update_progress, i, total_files, file_path, 0, 0)
-                    continue
-                
-                # Perform translation
-                translated_data = self.engine.translate_json_data(data=json_data, **kwargs_with_progress)
-                
-                # Save result
-                base, ext = os.path.splitext(filename)
-                new_filename = f"{base}_{kwargs['target_lang_code']}{ext}"
-                
-                potential_char_dir = os.path.join(save_dir, "public", "characters")
-                output_dir = potential_char_dir if os.path.isdir(potential_char_dir) else save_dir
-                
-                output_path = os.path.join(output_dir, new_filename)
-                if not save_json(output_path, translated_data):
-                    raise IOError(f"Failed to save translated file to {output_path}")
-
-            self.root.after(0, lambda: self.progress_bar.config(value=100))
-            self.root.after(0, lambda: self.status_label.config(text=f"Completed {total_files}/{total_files} files."))
-            self.root.after(0, lambda: messagebox.showinfo("Success", "Translation completed successfully."))
-        except Exception as e:
-            print(f"Translation Error: {e}")
-            self.root.after(0, lambda e=e: messagebox.showerror("Translation Error", f"An error occurred during translation:\n\n{str(e)}"))
-        finally:
-            self.root.after(0, lambda: self.set_ui_state(True))
-            self.root.after(0, lambda: self.status_label.config(text="Idle"))
+    def _done(self, ok, failed):
+        self._set_busy(False); self.bar.config(value=100)
+        if failed:
+            messagebox.showwarning("Finished with errors",
+                                   f"{ok} file(s) translated.\nFailed (not saved): {', '.join(failed)}\n\nSee the log for details.")
+        else:
+            messagebox.showinfo("Done", f"{ok} file(s) translated.")
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = TranslatorApp(root)
+    App(root)
     root.mainloop()
